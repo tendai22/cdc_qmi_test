@@ -42,9 +42,20 @@ pico_sdk_init()
 # Add executable. Default name is the project name, version 0.1
 
 add_executable(cdc_qmi_test cdc_qmi_test.c
-                cmd.c memprt.c support.c cdc.c
-                qmi_floppy.c
-                qmi_flash.c qmi_flash_async.c)
+                cdc.c)
+
+# ----------------------
+# pt_qmi_flash/floppy
+# ----------------------
+target_sources(cdc_qmi_test PRIVATE
+                cmd.c memprt.c support.c
+                pt_qmi_floppy.c pt_qmi_flash.c qmi_flash.c)
+# Add pt_tables source files
+include(cmake/generate_pt_tables.cmake)
+generate_pt_tables(cdc_qmi_test
+    pt_qmi_flash.c
+    pt_qmi_floppy.c
+)
 
 # stdio_usb.h 内でも参照されるので、pico-sdkビルド時だけでなく、
 # cdc_qmi_testバイナリビルドの際にも本マクロ定義が必要。
