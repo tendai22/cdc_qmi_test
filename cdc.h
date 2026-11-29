@@ -24,8 +24,8 @@ extern uint8_t mem[65536];
     (*(volatile uint8_t *)&mem[(addr)])
 
 // function declaration
-extern uint8_t getch(void);
-extern void putch(uint8_t c);
+//extern uint8_t getch(void);
+//extern void putch(uint8_t c);
 
 void cdc_receive_poll(void);
 void cdc_send_poll(void);

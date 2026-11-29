@@ -1,24 +1,25 @@
-#include <stdio.h>
-#include <stdint.h>
 #include <stdbool.h>
-//#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+// #include <stddef.h>
 
-
-//#include "pico/stdlib.h"
-//#include "hardware/clocks.h"
-//#include "hardware/uart.h"
-//#include "hardware/sync.h"
-#include "pico/stdlib.h"
+// #include "pico/stdlib.h"
+// #include "hardware/clocks.h"
+// #include "hardware/uart.h"
+// #include "hardware/sync.h"
 #include "pico/multicore.h"
-//#include "pico/stdio_usb.h"
-//#include "pico/time.h"
+#include "pico/stdlib.h"
+// #include "pico/stdio_usb.h"
+// #include "pico/time.h"
 #include "tusb.h"
 
 #include "cdc.h"
-#include "conf.h"
 #include "cmd.h"
-#include "qmi_flash.h"
+#include "conf.h"
 #include "memprt.h"
+#include "pt_qmi.h"
+#include "pt_qmi_floppy.h"
+#include "qmi_flash.h"
 
 // UART defines
 // By default the stdout UART is `uart0`, so we will use the second one
@@ -43,40 +44,9 @@ __attribute__((noinline)) void __time_critical_func(cdc_test_core1_entry)(void) 
     //
     // core1 (bus read/write loop)
     //
-    const char *message = "Hello from Core1!\r\n";
-    const char alphabet[26] = "abcdefghijklmnopqrstuvwxyz";
 
     int count = 0;
-    qmi_init();
     command_loop();
-
-    while (true) {
-#if 0
-        const char *p = message;
-
-        putch(alphabet[count++ % 26]);
-        putch(' ');
-        while (*p) {
-            putch((uint8_t)*p++);
-        }
-
-        // sleep_ms(1000);
-#endif
-#if 0
-        while (!kbhit()) {
-            tight_loop_contents();
-        }
-
-        int c = getch();
-        putch(c);
-#endif
-#if 0
-        int c;
-        while ((c = getchar()) != EOF) {
-            printf("%c", c);
-        }
-#endif
-    }
 }
 
 //
@@ -98,6 +68,11 @@ __attribute__((noinline)) int __time_critical_func(main)(void) {
     // UART0だけを使用
 
     // initialze interface variables
+    // Initialize CDC shared memory interface
+    MEM_VOLATILE(PUTCH_TRIGGER) = 0;
+    MEM_VOLATILE(PUTCH_DATA) = 0;
+    MEM_VOLATILE(PUTCH_TXREADY) = 0;
+
     MEM_VOLATILE(GETCH_ACK) = 0;
     MEM_VOLATILE(GETCH_DATA) = 0;
     MEM_VOLATILE(GETCH_RXREADY) = 0;
@@ -109,6 +84,8 @@ __attribute__((noinline)) int __time_critical_func(main)(void) {
 
     printf("UART0 output\n");
 
+    qmi_init(); // initialize before Core1 can issue requests
+
     multicore_launch_core1(cdc_test_core1_entry);
     // usb CDC handling
     int c;
@@ -119,6 +96,8 @@ __attribute__((noinline)) int __time_critical_func(main)(void) {
 
         cdc_send_poll();
         cdc_receive_poll();
+        pt_qmi_flash_poll();
+        pt_qmi_floppy_poll();
         tight_loop_contents();
     }
 }

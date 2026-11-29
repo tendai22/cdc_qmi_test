@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "hardware/sync.h"
 #include "hardware/uart.h"
 #include "pico/stdlib.h"
 
@@ -20,6 +21,7 @@
 #include "qmi_flash.h"
 #include "support.h"
 
+#include "cdc.h"
 #include "protothread.h"
 #include "pt_qmi.h"
 #include "pt_qmi_floppy.h"
@@ -76,15 +78,129 @@ static bool check_flash_address(uint32_t address) {
     return address < FLASH_SIZE;
 }
 
-static void print_error(const char *message) {
-    printf("ERROR: %s\n", message);
+// ------------------------------------------------------------
+// Core1 CDC character I/O via shared memory interface
+// ------------------------------------------------------------
+
+//
+// putch
+// Core0に1文字の送信を要求する。
+//
+static void putch(uint8_t c) {
+    // 前回の送信要求が処理されるまで待つ
+    while (MEM_VOLATILE(PUTCH_TRIGGER) != 0) {
+        tight_loop_contents();
+    }
+
+    __dmb();
+
+    // CDC送信可能になるまで待つ
+    while (MEM_VOLATILE(PUTCH_TXREADY) == 0) {
+        tight_loop_contents();
+    }
+
+    // 送信データをセット
+    MEM_VOLATILE(PUTCH_DATA) = c;
+
+    // DATAの書き込みをTRIGGERの通知より先行させる
+    __dmb();
+
+    // Core0へ送信要求を通知
+    MEM_VOLATILE(PUTCH_TRIGGER) = 1;
 }
 
+//
+// kbhit
+// 未読の受信データが存在するか確認する。
+// ノンブロッキング。
+//
+static bool kbhit(void) {
+    // 前回の受信完了通知が未処理ならfalse
+    if (MEM_VOLATILE(GETCH_ACK) != 0) {
+        return false;
+    }
+
+    __dmb();
+
+    // 未読の受信データの有無を返す
+    return MEM_VOLATILE(GETCH_RXREADY) != 0;
+}
+
+//
+// getch
+// Core0から1文字の受信データを取得する。
+// データ未到達の場合はブロックする。
+//
+static int getch(void) {
+    // 前回の受信完了通知が処理されるまで待つ
+    while (MEM_VOLATILE(GETCH_ACK) != 0) {
+        tight_loop_contents();
+    }
+
+    __dmb();
+
+    // 受信データが到着するまで待つ
+    while (MEM_VOLATILE(GETCH_RXREADY) == 0) {
+        tight_loop_contents();
+    }
+
+    // RXREADYの確認をDATAの読み出しより先行させる
+    __dmb();
+
+    // 受信データを取得
+    uint8_t c = MEM_VOLATILE(GETCH_DATA);
+
+    // DATAの読み出しをACKの通知より先行させる
+    __dmb();
+
+    // Core0へ受信完了を通知
+    MEM_VOLATILE(GETCH_ACK) = 1;
+
+    return (int)c;
+}
+
+// ------------------------------------------------------------
+// Formatted message output via CDC shared memory interface
+// ------------------------------------------------------------
+
+#define MESSAGE_BUFFER_SIZE 256
+
 static void message(const char *format, ...) {
+    static char buffer[MESSAGE_BUFFER_SIZE];
+
     va_list args;
     va_start(args, format);
-    int len = vprintf(format, args);
+    int len = vsnprintf(buffer, sizeof(buffer), format, args);
     va_end(args);
+
+    // 書式展開エラー
+    if (len < 0) {
+        return;
+    }
+
+    // バッファサイズを超えた場合は出力長を制限する
+    if ((size_t)len >= sizeof(buffer)) {
+        len = sizeof(buffer) - 1;
+    }
+
+    // 書式展開された文字列をCDCへ出力
+    for (int i = 0; i < len; i++) {
+        uint8_t c = (uint8_t)buffer[i];
+
+        // LFをCR+LFに変換する
+        // 既にCRがある場合は追加しない
+        if (c == '\n') {
+            if (i == 0 || buffer[i - 1] != '\r') {
+                putch('\r');
+            }
+        }
+
+        putch(c);
+    }
+}
+
+static void print_error(const char *str) {
+    message("ERROR: %s\n", str);
 }
 
 // ------------------------------------------------------------
@@ -208,7 +324,7 @@ static void command_read(const char *arg, int stable_flag) {
 
     time2 = time_us_32();
     message("time2: %8ld\n", time2 - time1);
-    message("Write completed.\n");
+    message("Read completed.\n");
 }
 
 // ------------------------------------------------------------
@@ -271,7 +387,7 @@ static void command_write(const char *arg, int async_flag) {
         while (!pt_is_done())
             tight_loop_contents();
 
-            time2 = time_us_64();
+        time2 = time_us_64();
         message("time2: %8lld\n", time2 - time1);
     }
     message("Write completed.\n");
@@ -314,15 +430,18 @@ static bool floppy_parse_request(const char *drive_arg, const char *lba_arg,
 static void command_floppy_read_test(const char *drive_arg, const char *lba_arg) {
     int drive;
     uint32_t lba;
-    if (!floppy_parse_request(drive_arg, lba_arg, &drive, &lba)) return;
+    if (!floppy_parse_request(drive_arg, lba_arg, &drive, &lba))
+        return;
 
-    while (!pt_floppy_issue_ready()) tight_loop_contents();
+    while (!pt_floppy_issue_ready())
+        tight_loop_contents();
     uint64_t time1 = time_us_64();
     if (!pt_issue_floppy_read(drive, lba, &sector_buffer[0])) {
         print_error("Floppy read issue failed");
         return;
     }
-    while (!pt_floppy_is_done()) tight_loop_contents();
+    while (!pt_floppy_is_done())
+        tight_loop_contents();
     uint64_t elapsed = time_us_64() - time1;
     int error = pt_floppy_error_code();
     if (error != PT_FLOPPY_RESULT_OK) {
@@ -338,15 +457,18 @@ static void command_floppy_read_test(const char *drive_arg, const char *lba_arg)
 static void command_floppy_write_test(const char *drive_arg, const char *lba_arg) {
     int drive;
     uint32_t lba;
-    if (!floppy_parse_request(drive_arg, lba_arg, &drive, &lba)) return;
+    if (!floppy_parse_request(drive_arg, lba_arg, &drive, &lba))
+        return;
 
-    while (!pt_floppy_issue_ready()) tight_loop_contents();
+    while (!pt_floppy_issue_ready())
+        tight_loop_contents();
     uint64_t time1 = time_us_64();
     if (!pt_issue_floppy_write(drive, lba, &sector_buffer[0])) {
         print_error("Floppy write issue failed");
         return;
     }
-    while (!pt_floppy_is_done()) tight_loop_contents();
+    while (!pt_floppy_is_done())
+        tight_loop_contents();
     uint64_t elapsed = time_us_64() - time1;
     int error = pt_floppy_error_code();
     if (error != PT_FLOPPY_RESULT_OK) {
@@ -383,7 +505,7 @@ static void command_sector_crc16(void) {
 
 static void command_sector_dump(const char *arg_offset, const char *arg_length) {
     static uint32_t next_address = 0;
-    uint32_t offset = 0; //next_address;
+    uint32_t offset = 0; // next_address;
     uint32_t length = 256;
     if (arg_offset && !parse_hex(arg_offset, &offset)) {
         print_error("Invalid sector buffer offset");
@@ -401,13 +523,14 @@ static void command_sector_dump(const char *arg_offset, const char *arg_length) 
         length = sizeof(sector_buffer) - offset;
     for (uint32_t i = 0; i < length; i += 16) {
         uint32_t n = length - i;
-        if (n > 16) n = 16;
+        if (n > 16)
+            n = 16;
         message("%04lX: ", (unsigned long)(offset + i));
         for (uint32_t j = 0; j < n; ++j)
             message("%02X ", sector_buffer[offset + i + j]);
         message("\n");
     }
-    //next_address = offset + length;
+    // next_address = offset + length;
 }
 
 // ------------------------------------------------------------
@@ -608,6 +731,21 @@ static void execute_command(char *line) {
     } else if (strcmp(argv[0], "c") == 0) {
         command_crc16(argc >= 2 ? argv[1] : NULL);
     } else {
+        // DEBUG: UART0 output
+        printf("[UNKNOWN COMMAND] argc=%d\n", argc);
+
+        for (int i = 0; i < argc; i++) {
+            printf("argv[%d]=<%s>\n", i, argv[i]);
+
+            const uint8_t *p = (const uint8_t *)argv[i];
+
+            printf("HEX:");
+            while (*p != '\0') {
+                printf(" %02X", (unsigned int)*p++);
+            }
+            printf("\n");
+        }
+
         print_error("Unknown command");
     }
 }
@@ -630,46 +768,63 @@ void command_loop(void) {
     floppy_ready = pt_qmi_floppy_init();
 
     message("\nQMI Flash monitor\n");
+
     if (floppy_ready) {
         message("Floppy initialized: A=%lu x %lu, B=%lu x %lu bytes\n",
-                (unsigned long)drive_size[0], (unsigned long)sector_size[0],
-                (unsigned long)drive_size[1], (unsigned long)sector_size[1]);
+                (unsigned long)drive_size[0],
+                (unsigned long)sector_size[0],
+                (unsigned long)drive_size[1],
+                (unsigned long)sector_size[1]);
     } else {
         print_error("Floppy initialization failed; fr/fw disabled");
     }
+
     command_help();
     test_crc16();
 
     while (true) {
 
+        // プロンプト出力
         message("> ");
-        fflush(stdout);
 
         length = 0;
 
+        // 1行入力
         while (true) {
-            char c = uart_getc(UART_ID);
+
+            // CDCから1文字入力（ブロック入力）
+            int c = getch();
+
+            // CR / LF : 入力確定
             if (c == '\r' || c == '\n') {
-                uart_putc_raw(UART_ID, '\r');
-                uart_putc_raw(UART_ID, '\n');
+                putch('\r');
+                putch('\n');
                 break;
             }
+
             // Backspace / Delete
             if (c == '\b' || c == 0x7F) {
                 if (length > 0) {
                     length--;
-                    uart_putc_raw(UART_ID, '\b');
-                    uart_putc_raw(UART_ID, ' ');
-                    uart_putc_raw(UART_ID, '\b');
+
+                    putch('\b');
+                    putch(' ');
+                    putch('\b');
                 }
                 continue;
             }
+
+            // 入力文字の格納とエコーバック
             if (length < LINE_SIZE - 1) {
-                line[length++] = c;
-                uart_putc_raw(UART_ID, c);
+                line[length++] = (char)c;
+                putch((uint8_t)c);
             }
         }
+
+        // 文字列終端
         line[length] = '\0';
+
+        // コマンド実行
         execute_command(line);
     }
 }
